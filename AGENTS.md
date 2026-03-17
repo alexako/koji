@@ -5,7 +5,8 @@
 ## Project Overview
 
 Koji is an AI-powered robot pet with a distributed architecture:
-- **Brain Server** (Go) - Runs on a home server, handles emotional state and LLM decisions
+- **Brain Server** (Go) - Runs on `theserver`, handles emotional state and event processing
+- **Audio Listener** (Python) - Runs on `thebrain`, handles mic input (Whisper), LLM responses (Ollama), and TTS output (josay/Chatterbox)
 - **Body** (Go) - Runs on Raspberry Pi, handles sensors and actuators
 - **Face Display** (C++/Arduino) - Runs on ESP32 with GC9A01 round TFT, animated eyes
 
@@ -22,30 +23,41 @@ Koji is an AI-powered robot pet with a distributed architecture:
 ┌─────────────────┐                    ┌─────────────────┐
 │   Brain Server  │     HTTP/JSON      │     ESP32       │
 │   (theserver)   │◄──────────────────►│  (face display) │
-│   Port 8585     │   GET /api/state   │  192.168.1.194  │
+│   Port 8585     │   GET /api/state   │  192.168.1.205  │
 │                 │   (poll 500ms)     └─────────────────┘
 │  - Mood state   │     
 │  - Event proc   │     HTTP/JSON      ┌─────────────────┐
-│  - Decay loop   │◄──────────────────►│  Sensors (TBD)  │
-│  - Face emotion │   POST /api/event  │  (desktop/Pi)   │
-└─────────────────┘                    └─────────────────┘
-        │
-        │  Gitea Actions (auto-deploy on push to main)
-        ▼
-┌─────────────────┐
+│  - Decay loop   │◄──────────────────►│ Audio Listener  │
+│  - Face emotion │   POST /api/event  │  (thebrain)     │
+└─────────────────┘                    │  192.168.1.241  │
+        │                              │  - Whisper STT  │
+        │  Gitea Actions               │  - Ollama LLM   │
+        │  (auto-deploy on push)       │  - josay TTS    │
+        ▼                              │  - PowerConf mic│
+┌─────────────────┐                    └─────────────────┘
 │   Docker        │
 │   koji-brain    │
 └─────────────────┘
 ```
 
+**Voice Response Flow:**
+1. PowerConf mic captures audio → Whisper transcribes speech
+2. Wake word "Koji" detected (fuzzy phonetic matching) → enters 30s conversation mode
+3. Transcribed text + current mood sent to Ollama (phi3:mini) on `thebrain`
+4. LLM generates short response in Koji's personality (curious little kid robot)
+5. Response spoken via josay (Chatterbox TTS) through system audio
+6. Conversation window extends 30s after each response
+
 **Current Deployment:**
 - Brain server runs on `theserver` at `http://192.168.1.41:8585`
+- Audio listener runs on `thebrain` (192.168.1.241) with Anker PowerConf USB mic
 - ESP32 face display polls `/api/state` every 500ms
-- CI/CD via Gitea Actions auto-deploys on push to main
+- CI/CD via Gitea Actions auto-deploys brain on push to main
 
 **API Endpoints (Brain Server):**
 - `GET /api/state` - Current mood, intensity, face emotion, emotion_index
 - `POST /api/event` - Send sensor events, returns full state for immediate reaction
+- `GET /api/face-status` - Whether face display is connected (polling recently)
 - `GET /health` - Health check
 
 ---

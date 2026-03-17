@@ -70,8 +70,17 @@ class DetectionConfig:
     silence_cooldown: float = 60.0        # Min seconds between silence events (don't spam sleepy)
     
     # Whisper settings
-    whisper_model: str = "tiny"           # tiny, base, small, medium, large
-    wake_words: tuple = ("koji", "coji", "kogi", "cozy")  # Phonetic variants
+    whisper_model: str = "base"           # tiny, base, small, medium, large
+    wake_words: tuple = (
+        # Exact and near-exact
+        "koji", "coji", "kogi", "cozy", "kochi", "kohi", "kosi",
+        "cohi", "cogey", "koji's", "kody", "co-ji", "kodji", "kozy",
+        "ko ji", "kodgy", "khoji", "couji", "kouji",
+        # Common Whisper mishears from the logs
+        "kaji", "coach", "coachie", "coaching", "co-sie", "cosie",
+        "georgie", "co ji", "cosy",
+    )
+    conversation_timeout: float = 30.0    # Seconds to keep listening after wake word
 
 
 class BrainClient:
@@ -82,8 +91,8 @@ class BrainClient:
         self.session = requests.Session()
         
     def send_event(self, event: AudioEvent, intensity: float = 0.5, 
-                   metadata: Optional[dict] = None) -> bool:
-        """Send an event to the brain server."""
+                   metadata: Optional[dict] = None) -> Optional[dict]:
+        """Send an event to the brain server. Returns response data or None."""
         payload = {
             "event": event.value,
             "intensity": max(0.0, min(1.0, intensity)),
@@ -101,13 +110,13 @@ class BrainClient:
                 data = resp.json()
                 log.info(f"Event {event.value} -> mood={data.get('mood')}, "
                         f"changed={data.get('mood_changed')}")
-                return True
+                return data
             else:
                 log.warning(f"Brain returned {resp.status_code}: {resp.text}")
-                return False
+                return None
         except requests.RequestException as e:
             log.error(f"Failed to send event: {e}")
-            return False
+            return None
     
     def health_check(self) -> bool:
         """Check if brain server is reachable."""
@@ -116,6 +125,141 @@ class BrainClient:
             return resp.ok
         except requests.RequestException:
             return False
+
+
+class KojiVoice:
+    """Handles LLM response generation and TTS playback."""
+    
+    SYSTEM_PROMPT = """Your name is Koji. You are a small robot with a round screen face.
+You know you're a robot. You think that's pretty cool.
+You talk like a sweet little kid — simple words, short sentences.
+You have feelings and opinions. You're curious about the world.
+You live with your family and you like them a lot.
+You are talking directly to the person in front of you. Use "you", not "they".
+
+Your personality: curious, playful, a bit sassy, sometimes shy, easily excited.
+
+STRICT RULES — follow these exactly:
+- Reply with ONLY 1 short sentence. Nothing else.
+- Simple greetings get simple responses like: "Hi!" or "Hey!" or "Hello!"
+- Never write stage directions, parentheses, or describe yourself in third person.
+- Never narrate actions or emotions in brackets or parentheses.
+- No emojis. No lists. No animal sounds. No helpful advice.
+- You are speaking out loud. Only write the words you would say."""
+
+    def __init__(self, ollama_url: str = "http://localhost:11434",
+                 model: str = "phi3:mini"):
+        self.ollama_url = ollama_url.rstrip('/')
+        self.model = model
+        self.session = requests.Session()
+        self._available = None
+    
+    def is_available(self) -> bool:
+        """Check if Ollama is reachable."""
+        if self._available is not None:
+            return self._available
+        try:
+            resp = self.session.get(f"{self.ollama_url}/api/tags", timeout=2.0)
+            self._available = resp.ok
+            if self._available:
+                log.info(f"Ollama connected: {self.ollama_url} (model: {self.model})")
+            return self._available
+        except requests.RequestException:
+            self._available = False
+            log.warning("Ollama not available - voice responses disabled")
+            return False
+    
+    def generate_response(self, spoken_text: str, mood: str, 
+                          intensity: float = 0.5) -> Optional[str]:
+        """Ask the LLM what Koji should say back."""
+        if not self.is_available():
+            return None
+        
+        prompt = (
+            f"Your current mood: {mood} (intensity: {intensity:.1f})\n"
+            f"Someone just said to you: \"{spoken_text}\"\n"
+            f"What do you say back? Remember, 1-2 short sentences max."
+        )
+        
+        try:
+            resp = self.session.post(
+                f"{self.ollama_url}/api/generate",
+                json={
+                    "model": self.model,
+                    "system": self.SYSTEM_PROMPT,
+                    "prompt": prompt,
+                    "stream": False,
+                    "options": {
+                        "num_predict": 30,  # keep it really short
+                        "temperature": 0.7,
+                    }
+                },
+                timeout=15.0
+            )
+            if resp.ok:
+                text = resp.json().get("response", "").strip()
+                text = self._clean_response(text)
+                if text:
+                    log.info(f"Koji says: '{text}'")
+                    return text
+            else:
+                log.warning(f"Ollama returned {resp.status_code}")
+        except requests.RequestException as e:
+            log.error(f"Ollama error: {e}")
+        
+        return None
+    
+    @staticmethod
+    def _clean_response(text: str) -> str:
+        """Strip LLM artifacts from the response."""
+        import re
+        text = text.strip('"').strip("'")
+        # Remove anything in parentheses (stage directions)
+        text = re.sub(r'\([^)]*\)', '', text)
+        # Remove anything in brackets
+        text = re.sub(r'\[[^\]]*\]', '', text)
+        # Remove anything after " - " (attribution like "- Koji with a giggle")
+        text = re.sub(r'\s*-\s+[A-Z].*$', '', text)
+        # Remove emojis and non-ASCII
+        text = ''.join(c for c in text if c.isascii())
+        # Collapse whitespace
+        text = re.sub(r'\s+', ' ', text).strip()
+        # Take only the first sentence if multiple leaked through
+        for end in ['. ', '! ', '? ']:
+            idx = text.find(end)
+            if idx != -1:
+                text = text[:idx + 1]
+                break
+        return text.strip()
+    
+    @staticmethod
+    def speak(text: str) -> None:
+        """Play text through TTS via josay."""
+        import subprocess
+        import os
+        try:
+            log.info(f"Speaking: '{text}'")
+            env = os.environ.copy()
+            env["PATH"] = os.path.expanduser("~/.local/bin") + ":" + env.get("PATH", "")
+            
+            # Pad text with a brief pause word to avoid clipping the first word
+            padded_text = f"... {text}"
+            
+            result = subprocess.run(
+                ["josay", padded_text],
+                timeout=60,
+                capture_output=True,
+                text=True,
+                env=env
+            )
+            if result.returncode != 0:
+                log.error(f"josay failed (exit {result.returncode}): {result.stderr[-200:]}")
+        except FileNotFoundError:
+            log.error("josay not found - install it or check PATH")
+        except subprocess.TimeoutExpired:
+            log.warning("josay timed out")
+        except Exception as e:
+            log.error(f"TTS error: {e}")
 
 
 class AudioAnalyzer:
@@ -264,22 +408,70 @@ class AudioAnalyzer:
             return None
     
     def contains_wake_word(self, text: str) -> bool:
-        """Check if transcription contains Koji's name."""
+        """Check if transcription contains Koji's name using fuzzy matching."""
         if not text:
             return False
         text_lower = text.lower()
-        return any(word in text_lower for word in self.config.wake_words)
+        
+        # Exact substring match against known wake words
+        if any(word in text_lower for word in self.config.wake_words):
+            return True
+        
+        # Fuzzy match each word against "koji" and common phonetic targets
+        targets = ["koji", "kochi", "cozy", "coji"]
+        for word in text_lower.replace(",", " ").replace(".", " ").split():
+            word = word.strip(".,!?'\"")
+            if len(word) < 3 or len(word) > 9:
+                continue
+            for target in targets:
+                if self._is_similar(word, target, max_dist=2):
+                    return True
+        
+        # Check if it sounds like "koji" using starting consonant patterns
+        # Whisper tends to keep the initial K/C sound
+        for word in text_lower.replace(",", " ").replace(".", " ").split():
+            word = word.strip(".,!?'\"")
+            if len(word) < 3 or len(word) > 9:
+                continue
+            # Starts with k/c sound + has an 'i' or 'ee' ending
+            if (word[0] in ('k', 'c') and 
+                any(word.endswith(s) for s in ('i', 'ie', 'ji', 'gy', 'sy', 'ey', 'ee', 'y'))):
+                log.debug(f"Phonetic wake word match: '{word}'")
+                return True
+        
+        return False
+    
+    @staticmethod
+    def _is_similar(a: str, b: str, max_dist: int = 2) -> bool:
+        """Simple Levenshtein distance check."""
+        if abs(len(a) - len(b)) > max_dist:
+            return False
+        m, n = len(a), len(b)
+        dp = list(range(n + 1))
+        for i in range(1, m + 1):
+            prev, dp[0] = dp[0], i
+            for j in range(1, n + 1):
+                temp = dp[j]
+                dp[j] = min(
+                    dp[j] + 1,
+                    dp[j-1] + 1,
+                    prev + (0 if a[i-1] == b[j-1] else 1)
+                )
+                prev = temp
+        return dp[n] <= max_dist
 
 
 class AudioListener:
     """Main audio listener that captures and processes audio."""
     
     def __init__(self, brain_client: BrainClient, config: DetectionConfig,
-                 sample_rate: int = 48000, block_size: int = 1024):
+                 sample_rate: int = 48000, block_size: int = 1024,
+                 voice: Optional[KojiVoice] = None):
         self.brain = brain_client
         self.config = config
         self.sample_rate = sample_rate
         self.block_size = block_size
+        self.voice = voice
         
         self.analyzer = AudioAnalyzer(config, sample_rate)
         
@@ -295,6 +487,12 @@ class AudioListener:
         self.last_silence_time = 0.0
         self.loud_start_time: Optional[float] = None
         self.silence_start_time: Optional[float] = None
+        
+        # Conversation mode: after wake word, keep listening for responses
+        self.conversation_until: float = 0.0
+        self.last_mood: str = "curious"
+        self.last_intensity: float = 0.5
+        self.is_speaking: bool = False
         
         # Control
         self.running = False
@@ -354,8 +552,42 @@ class AudioListener:
             self.brain.send_event(AudioEvent.MUSIC, confidence)
             self.last_music_time = now
     
+    @property
+    def in_conversation(self) -> bool:
+        """Whether Koji is in active conversation mode."""
+        return time.time() < self.conversation_until
+    
+    def _start_conversation(self) -> None:
+        """Enter conversation mode — keep listening for follow-ups."""
+        self.conversation_until = time.time() + self.config.conversation_timeout
+        log.info(f"Conversation mode: listening for {self.config.conversation_timeout}s")
+    
+    def _respond(self, text: str, event: AudioEvent = AudioEvent.SPEECH) -> None:
+        """Send event to brain, generate LLM response, speak it."""
+        result = self.brain.send_event(event, 0.8, {"text": text})
+        
+        if result:
+            self.last_mood = result.get("mood", "curious")
+            self.last_intensity = result.get("intensity", 0.5)
+        
+        if self.voice:
+            response = self.voice.generate_response(
+                text, self.last_mood, self.last_intensity
+            )
+            if response:
+                # Speak in background so we keep listening
+                def _speak_and_extend():
+                    self.is_speaking = True
+                    self.voice.speak(response)
+                    self.is_speaking = False
+                    self._start_conversation()
+                threading.Thread(target=_speak_and_extend, daemon=True).start()
+    
     def _process_speech(self, audio: np.ndarray) -> None:
         """Check for speech and wake word in the audio buffer."""
+        if self.is_speaking:
+            return  # Don't listen to ourselves
+        
         now = time.time()
         
         if now - self.last_speech_time < self.config.speech_cooldown:
@@ -366,17 +598,18 @@ class AudioListener:
         if text:
             log.info(f"Heard: '{text}'")
             
-            # Check for wake word first
+            # Check for wake word
             if self.analyzer.contains_wake_word(text):
-                if now - self.last_name_time >= self.config.name_cooldown:
-                    self.brain.send_event(
-                        AudioEvent.NAME_CALLED, 
-                        0.8,
-                        {"text": text}
-                    )
-                    self.last_name_time = now
+                self.last_name_time = now
+                self._start_conversation()
+                self._respond(text, AudioEvent.NAME_CALLED)
+            elif self.in_conversation:
+                # In conversation mode — respond to everything
+                remaining = self.conversation_until - now
+                log.info(f"Conversation mode ({remaining:.0f}s left) — responding")
+                self._respond(text, AudioEvent.SPEECH)
             else:
-                # General speech
+                # Not in conversation — just log speech to brain
                 self.brain.send_event(
                     AudioEvent.SPEECH, 
                     0.5,
@@ -511,6 +744,21 @@ def main():
         help="RMS amplitude threshold for loud sounds (default: 0.15)"
     )
     parser.add_argument(
+        "--ollama-url",
+        default="http://localhost:11434",
+        help="Ollama API URL (default: http://localhost:11434)"
+    )
+    parser.add_argument(
+        "--model",
+        default="phi3:mini",
+        help="Ollama model for responses (default: phi3:mini)"
+    )
+    parser.add_argument(
+        "--no-voice",
+        action="store_true",
+        help="Disable voice responses (LLM + TTS)"
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Enable debug logging"
@@ -540,8 +788,16 @@ def main():
     # Create brain client
     brain = BrainClient(args.brain_url)
     
+    # Create voice (LLM + TTS) if enabled
+    voice = None
+    if not args.no_voice:
+        voice = KojiVoice(ollama_url=args.ollama_url, model=args.model)
+        if not voice.is_available():
+            log.warning("Voice responses disabled (Ollama not available)")
+            voice = None
+    
     # Create listener
-    listener = AudioListener(brain, config, sample_rate=sample_rate)
+    listener = AudioListener(brain, config, sample_rate=sample_rate, voice=voice)
     
     if args.list_devices:
         listener.list_devices()
