@@ -1,1 +1,7 @@
 koji
+brain
+brain-linux
+brain-linux-static
+audio-listener/venv/
+esp32-face/src_backup/
+esp32-face/.pio/

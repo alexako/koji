@@ -1,0 +1,15 @@
+# Audio capture and processing
+sounddevice>=0.4.6
+numpy>=1.24.0
+
+# Audio analysis
+librosa>=0.10.0
+
+# Speech recognition (uses OpenAI Whisper locally)
+openai-whisper>=20231117
+
+# HTTP requests to brain server
+requests>=2.31.0
+
+# For faster whisper inference (optional but recommended)
+# torch with CUDA if you have a GPU
