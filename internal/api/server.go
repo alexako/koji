@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -131,7 +132,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Log when a new client starts polling (e.g. ESP32 face display coming online)
+	// Strip port from RemoteAddr to avoid treating each connection as a new client
 	clientIP := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(clientIP); err == nil {
+		clientIP = host
+	}
 	s.mu.Lock()
 	if !s.knownClients[clientIP] {
 		s.knownClients[clientIP] = true
