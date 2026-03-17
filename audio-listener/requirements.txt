@@ -8,6 +8,12 @@ librosa>=0.10.0
 # Speech recognition (uses OpenAI Whisper locally)
 openai-whisper>=20231117
 
+# Resampling (48kHz capture -> 16kHz for Whisper)
+scipy>=1.11.0
+
+# Speaker recognition
+resemblyzer>=0.1.4
+
 # HTTP requests to brain server
 requests>=2.31.0
 

@@ -13,13 +13,12 @@ Usage:
 """
 
 import argparse
-import json
 import logging
+import os
 import queue
-import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
@@ -47,6 +46,47 @@ class AudioEvent(Enum):
     SPEECH = "speech"
     NAME_CALLED = "name_called"
     SILENCE = "silence"
+    PETTED = "petted"
+
+
+# Quick word reactions — pattern matched against transcriptions.
+# Each entry: (keywords, event, intensity)
+# Matched in order; first match wins.
+WORD_REACTIONS = [
+    # Greetings → happy
+    (["hello", "hi there", "hey there", "howdy", "good morning",
+      "good afternoon", "good evening", "what's up", "sup"], 
+     AudioEvent.PETTED, 0.6),
+    # Scary → startled
+    (["boo", "rawr", "roar", "bang", "watch out", "behind you",
+      "scary", "monster"], 
+     AudioEvent.LOUD_NOISE, 0.8),
+    # Praise → happy  
+    (["good boy", "good girl", "good robot", "good koji", "love you",
+      "you're cute", "so cute", "adorable", "i like you", "proud of you",
+      "well done", "nice job", "awesome"], 
+     AudioEvent.PETTED, 0.9),
+    # Sleep → sleepy
+    (["go to sleep", "sleep time", "nap time", "sleepy time", "bedtime",
+      "good night", "goodnight", "time for bed", "night night", "shh",
+      "quiet time", "rest now"], 
+     AudioEvent.SILENCE, 0.8),
+    # Play → excited
+    (["let's play", "play time", "wanna play", "play with me",
+      "let's go", "come on", "dance", "party"], 
+     AudioEvent.MUSIC, 0.7),
+]
+
+
+def match_word_reaction(text: str) -> Optional[tuple]:
+    """Check if text matches any word reaction pattern.
+    Returns (event, intensity) or None."""
+    text_lower = text.lower()
+    for keywords, event, intensity in WORD_REACTIONS:
+        for kw in keywords:
+            if kw in text_lower:
+                return (event, intensity, kw)
+    return None
 
 
 @dataclass
@@ -127,6 +167,156 @@ class BrainClient:
             return False
 
 
+class SpeakerRecognizer:
+    """Identifies who is speaking using voice embeddings."""
+    
+    SIMILARITY_THRESHOLD = 0.75
+    
+    def __init__(self, voices_dir: str = None):
+        self._encoder = None
+        self._profiles: dict[str, np.ndarray] = {}  # name -> embedding
+        self.voices_dir = voices_dir or os.path.expanduser("~/voice-samples")
+    
+    def _load_encoder(self):
+        """Lazy-load the voice encoder."""
+        if self._encoder is not None:
+            return
+        from resemblyzer import VoiceEncoder
+        self._encoder = VoiceEncoder()
+        log.info("Voice encoder loaded")
+        self._enroll_voices()
+    
+    def _enroll_voices(self):
+        """Build speaker profiles from voice samples."""
+        from resemblyzer import preprocess_wav
+        from pathlib import Path
+        
+        # Enrollment config: name -> list of wav paths
+        enrollment = {
+            "Alex": [os.path.join(self.voices_dir, f"{i}.wav") for i in range(1, 9)],
+            "Jo": [os.path.join(self.voices_dir, "Jo", "jo.wav")],
+        }
+        
+        for name, paths in enrollment.items():
+            embeddings = []
+            for p in paths:
+                if os.path.exists(p):
+                    try:
+                        wav = preprocess_wav(Path(p))
+                        embeddings.append(self._encoder.embed_utterance(wav))
+                    except Exception as e:
+                        log.warning(f"Failed to process {p}: {e}")
+            
+            if embeddings:
+                # Average all embeddings for a robust profile
+                self._profiles[name] = np.mean(embeddings, axis=0)
+                log.info(f"Enrolled speaker '{name}' from {len(embeddings)} samples")
+        
+        log.info(f"Speaker recognition ready: {list(self._profiles.keys())}")
+    
+    def identify(self, audio: np.ndarray, sample_rate: int = 16000) -> Optional[str]:
+        """Identify who is speaking from an audio chunk.
+        Returns speaker name or None if unknown."""
+        self._load_encoder()
+        
+        try:
+            from resemblyzer import preprocess_wav
+            # Resemblyzer expects float64 audio at 16kHz
+            if audio.dtype != np.float64:
+                audio = audio.astype(np.float64)
+            
+            # Need enough audio to get a meaningful embedding (~1-2 seconds)
+            if len(audio) < sample_rate:
+                return None
+            
+            embedding = self._encoder.embed_utterance(audio)
+            
+            best_name = None
+            best_score = 0.0
+            for name, profile in self._profiles.items():
+                score = float(np.dot(embedding, profile))
+                if score > best_score:
+                    best_score = score
+                    best_name = name
+            
+            if best_score >= self.SIMILARITY_THRESHOLD:
+                log.debug(f"Speaker: {best_name} (score={best_score:.3f})")
+                return best_name
+            else:
+                log.debug(f"Unknown speaker (best={best_name}, score={best_score:.3f})")
+                return None
+        except Exception as e:
+            log.debug(f"Speaker identification failed: {e}")
+            return None
+
+
+class ConversationMemory:
+    """Tracks recent conversation turns and persistent facts about Koji's world."""
+    
+    MAX_TURNS = 10  # Keep last N exchanges
+    
+    def __init__(self, facts_path: Optional[str] = None):
+        self.turns: list[dict] = []  # [{"role": "human"/"koji", "text": "..."}, ...]
+        self.facts_path = facts_path or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "data", "koji_memory.txt"
+        )
+        self._load_facts()
+    
+    def _load_facts(self) -> None:
+        """Load persistent facts from disk."""
+        self.facts: list[str] = []
+        try:
+            if os.path.exists(self.facts_path):
+                with open(self.facts_path, 'r') as f:
+                    self.facts = [line.strip() for line in f if line.strip()]
+                log.info(f"Loaded {len(self.facts)} memories from {self.facts_path}")
+        except Exception as e:
+            log.warning(f"Could not load memories: {e}")
+    
+    def add_human(self, text: str) -> None:
+        """Record what the human said."""
+        self.turns.append({"role": "human", "text": text})
+        if len(self.turns) > self.MAX_TURNS:
+            self.turns = self.turns[-self.MAX_TURNS:]
+    
+    def add_koji(self, text: str) -> None:
+        """Record what Koji said."""
+        self.turns.append({"role": "koji", "text": text})
+        if len(self.turns) > self.MAX_TURNS:
+            self.turns = self.turns[-self.MAX_TURNS:]
+    
+    def add_fact(self, fact: str) -> None:
+        """Store a new persistent fact."""
+        if fact not in self.facts:
+            self.facts.append(fact)
+            self._save_facts()
+            log.info(f"New memory: '{fact}'")
+    
+    def _save_facts(self) -> None:
+        """Persist facts to disk."""
+        try:
+            os.makedirs(os.path.dirname(self.facts_path), exist_ok=True)
+            with open(self.facts_path, 'w') as f:
+                f.write('\n'.join(self.facts) + '\n')
+        except Exception as e:
+            log.warning(f"Could not save memories: {e}")
+    
+    def format_context(self) -> str:
+        """Format memory for injection into the LLM prompt."""
+        parts = []
+        
+        if self.facts:
+            parts.append("Things you remember:\n" + '\n'.join(f"- {f}" for f in self.facts[-10:]))
+        
+        if self.turns:
+            parts.append("Recent conversation:")
+            for turn in self.turns[-6:]:  # Last 6 turns for context
+                speaker = "Them" if turn["role"] == "human" else "You"
+                parts.append(f"  {speaker}: {turn['text']}")
+        
+        return '\n'.join(parts)
+
+
 class KojiVoice:
     """Handles LLM response generation and TTS playback."""
     
@@ -148,11 +338,12 @@ STRICT RULES — follow these exactly:
 - You are speaking out loud. Only write the words you would say."""
 
     def __init__(self, ollama_url: str = "http://localhost:11434",
-                 model: str = "phi3:mini"):
+                 model: str = "mistral:latest"):
         self.ollama_url = ollama_url.rstrip('/')
         self.model = model
         self.session = requests.Session()
         self._available = None
+        self.memory = ConversationMemory()
     
     def is_available(self) -> bool:
         """Check if Ollama is reachable."""
@@ -170,16 +361,26 @@ STRICT RULES — follow these exactly:
             return False
     
     def generate_response(self, spoken_text: str, mood: str, 
-                          intensity: float = 0.5) -> Optional[str]:
+                          intensity: float = 0.5,
+                          speaker: Optional[str] = None) -> Optional[str]:
         """Ask the LLM what Koji should say back."""
         if not self.is_available():
             return None
         
-        prompt = (
-            f"Your current mood: {mood} (intensity: {intensity:.1f})\n"
-            f"Someone just said to you: \"{spoken_text}\"\n"
-            f"What do you say back? Remember, 1-2 short sentences max."
-        )
+        # Track what the human said
+        speaker_label = speaker or "Someone"
+        self.memory.add_human(spoken_text)
+        
+        # Build prompt with memory context
+        memory_context = self.memory.format_context()
+        prompt_parts = [f"Your current mood: {mood} (intensity: {intensity:.1f})"]
+        if speaker:
+            prompt_parts.append(f"You recognize this person — their name is {speaker}.")
+        if memory_context:
+            prompt_parts.append(memory_context)
+        prompt_parts.append(f"{speaker_label} just said to you: \"{spoken_text}\"")
+        prompt_parts.append("What do you say back? Remember, 1 short sentence max.")
+        prompt = '\n\n'.join(prompt_parts)
         
         try:
             resp = self.session.post(
@@ -201,6 +402,13 @@ STRICT RULES — follow these exactly:
                 text = self._clean_response(text)
                 if text:
                     log.info(f"Koji says: '{text}'")
+                    self.memory.add_koji(text)
+                    # Extract facts in background (don't slow down response)
+                    threading.Thread(
+                        target=self._extract_facts, 
+                        args=(spoken_text,),
+                        daemon=True
+                    ).start()
                     return text
             else:
                 log.warning(f"Ollama returned {resp.status_code}")
@@ -208,6 +416,32 @@ STRICT RULES — follow these exactly:
             log.error(f"Ollama error: {e}")
         
         return None
+    
+    def _extract_facts(self, spoken_text: str) -> None:
+        """Ask the LLM if anything worth remembering was said."""
+        try:
+            resp = self.session.post(
+                f"{self.ollama_url}/api/generate",
+                json={
+                    "model": self.model,
+                    "prompt": (
+                        f'Someone said: "{spoken_text}"\n\n'
+                        'Does this contain a fact worth remembering about this person '
+                        '(like their name, something they like, or something important)?\n'
+                        'If yes, reply with ONLY the fact as a short phrase. '
+                        'If no, reply with just "no".'
+                    ),
+                    "stream": False,
+                    "options": {"num_predict": 30, "temperature": 0.3}
+                },
+                timeout=10.0
+            )
+            if resp.ok:
+                fact = resp.json().get("response", "").strip().strip('"')
+                if fact and fact.lower() not in ("no", "no.", "none", "n/a"):
+                    self.memory.add_fact(fact)
+        except Exception as e:
+            log.debug(f"Fact extraction failed: {e}")
     
     @staticmethod
     def _clean_response(text: str) -> str:
@@ -466,12 +700,14 @@ class AudioListener:
     
     def __init__(self, brain_client: BrainClient, config: DetectionConfig,
                  sample_rate: int = 48000, block_size: int = 1024,
-                 voice: Optional[KojiVoice] = None):
+                 voice: Optional[KojiVoice] = None,
+                 speaker: Optional[SpeakerRecognizer] = None):
         self.brain = brain_client
         self.config = config
         self.sample_rate = sample_rate
         self.block_size = block_size
         self.voice = voice
+        self.speaker = speaker
         
         self.analyzer = AudioAnalyzer(config, sample_rate)
         
@@ -557,14 +793,22 @@ class AudioListener:
         """Whether Koji is in active conversation mode."""
         return time.time() < self.conversation_until
     
+    def _play_wake_sound(self) -> None:
+        """Play a quick chirp to acknowledge the wake word."""
+        import subprocess, os
+        sound = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sounds", "wake.wav")
+        if os.path.exists(sound):
+            subprocess.Popen(["aplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    
     def _start_conversation(self) -> None:
         """Enter conversation mode — keep listening for follow-ups."""
         self.conversation_until = time.time() + self.config.conversation_timeout
         log.info(f"Conversation mode: listening for {self.config.conversation_timeout}s")
     
-    def _respond(self, text: str, event: AudioEvent = AudioEvent.SPEECH) -> None:
+    def _respond(self, text: str, event: AudioEvent = AudioEvent.SPEECH, 
+                 speaker: Optional[str] = None) -> None:
         """Send event to brain, generate LLM response, speak it."""
-        result = self.brain.send_event(event, 0.8, {"text": text})
+        result = self.brain.send_event(event, 0.8, {"text": text, "speaker": speaker or ""})
         
         if result:
             self.last_mood = result.get("mood", "curious")
@@ -572,7 +816,7 @@ class AudioListener:
         
         if self.voice:
             response = self.voice.generate_response(
-                text, self.last_mood, self.last_intensity
+                text, self.last_mood, self.last_intensity, speaker=speaker
             )
             if response:
                 # Speak in background so we keep listening
@@ -596,25 +840,40 @@ class AudioListener:
         text = self.analyzer.transcribe_speech(audio)
         
         if text:
-            log.info(f"Heard: '{text}'")
+            # Identify who's speaking
+            speaker_name = None
+            if self.speaker:
+                audio_16k = self.analyzer._resample_to_16k(audio)
+                speaker_name = self.speaker.identify(audio_16k, sample_rate=16000)
             
-            # Check for wake word
+            speaker_tag = f" [{speaker_name}]" if speaker_name else ""
+            log.info(f"Heard{speaker_tag}: '{text}'")
+            
+            # Check for wake word first (triggers conversation mode)
             if self.analyzer.contains_wake_word(text):
                 self.last_name_time = now
                 self._start_conversation()
-                self._respond(text, AudioEvent.NAME_CALLED)
+                self._play_wake_sound()
+                self._respond(text, AudioEvent.NAME_CALLED, speaker=speaker_name)
             elif self.in_conversation:
                 # In conversation mode — respond to everything
                 remaining = self.conversation_until - now
                 log.info(f"Conversation mode ({remaining:.0f}s left) — responding")
-                self._respond(text, AudioEvent.SPEECH)
+                self._respond(text, AudioEvent.SPEECH, speaker=speaker_name)
             else:
-                # Not in conversation — just log speech to brain
-                self.brain.send_event(
-                    AudioEvent.SPEECH, 
-                    0.5,
-                    {"text": text}
-                )
+                # Check for quick word reactions (no LLM, just mood change)
+                reaction = match_word_reaction(text)
+                if reaction:
+                    event, intensity, keyword = reaction
+                    log.info(f"Word reaction: '{keyword}' -> {event.value} ({intensity})")
+                    self.brain.send_event(event, intensity, {"text": text, "speaker": speaker_name or ""})
+                else:
+                    # Generic speech
+                    self.brain.send_event(
+                        AudioEvent.SPEECH, 
+                        0.5,
+                        {"text": text, "speaker": speaker_name or ""}
+                    )
             
             self.last_speech_time = now
     
@@ -750,8 +1009,8 @@ def main():
     )
     parser.add_argument(
         "--model",
-        default="phi3:mini",
-        help="Ollama model for responses (default: phi3:mini)"
+        default="mistral:latest",
+        help="Ollama model for responses (default: mistral:latest)"
     )
     parser.add_argument(
         "--no-voice",
@@ -796,8 +1055,11 @@ def main():
             log.warning("Voice responses disabled (Ollama not available)")
             voice = None
     
+    # Create speaker recognizer (lazy-loads on first use)
+    speaker = SpeakerRecognizer()
+    
     # Create listener
-    listener = AudioListener(brain, config, sample_rate=sample_rate, voice=voice)
+    listener = AudioListener(brain, config, sample_rate=sample_rate, voice=voice, speaker=speaker)
     
     if args.list_devices:
         listener.list_devices()
