@@ -29,12 +29,15 @@ eEmotions currentEmotion = eEmotions::Normal;
 bool wifiConnected = false;
 
 void setupWiFi() {
-  Serial.print("Connecting to WiFi");
+  Serial.print("Connecting to WiFi '");
+  Serial.print(WIFI_SSID);
+  Serial.print("'");
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   
   int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+  while (WiFi.status() != WL_CONNECTED && attempts < 40) {
     delay(500);
     Serial.print(".");
     attempts++;
@@ -47,8 +50,28 @@ void setupWiFi() {
     Serial.println(WiFi.localIP());
   } else {
     Serial.println();
-    Serial.println("WiFi connection failed - running in standalone mode");
+    Serial.println("WiFi connection failed - will keep retrying in background");
   }
+}
+
+void checkWiFi() {
+  // If WiFi drops or never connected, keep trying
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wifiConnected) {
+      wifiConnected = true;
+      Serial.print("WiFi connected! IP: ");
+      Serial.println(WiFi.localIP());
+    }
+    return;
+  }
+  
+  if (wifiConnected) {
+    wifiConnected = false;
+    Serial.println("WiFi disconnected - attempting reconnect");
+  }
+  
+  // WiFi.setAutoReconnect handles the actual reconnection,
+  // we just track state here
 }
 
 eEmotions indexToEmotion(int index) {
@@ -59,13 +82,13 @@ eEmotions indexToEmotion(int index) {
 }
 
 void pollBrainState() {
-  if (!wifiConnected || WiFi.status() != WL_CONNECTED) {
+  if (!wifiConnected) {
     return;
   }
 
   HTTPClient http;
   http.begin(BRAIN_URL);
-  http.setTimeout(1000);
+  http.setTimeout(3000);
   
   int httpCode = http.GET();
   
@@ -141,6 +164,9 @@ void setup(void) {
 }
 
 void loop() {
+  // Check WiFi connection and reconnect if needed
+  checkWiFi();
+
   // Poll brain server periodically
   unsigned long now = millis();
   if (now - lastPoll >= POLL_INTERVAL_MS) {

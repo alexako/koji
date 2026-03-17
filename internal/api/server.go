@@ -33,6 +33,10 @@ type Server struct {
 	lastAction   string
 	lastActionAt time.Time
 
+	// Track known polling clients (e.g. ESP32 face display)
+	knownClients map[string]bool
+	faceLastSeen time.Time
+
 	// Test mode: override emotion for testing
 	testEmotionOverride int
 	testEmotionExpiry   time.Time
@@ -44,6 +48,7 @@ func NewServer(addr string, provider StateProvider, eventHandler EventHandler) *
 		addr:         addr,
 		provider:     provider,
 		eventHandler: eventHandler,
+		knownClients: make(map[string]bool),
 	}
 }
 
@@ -98,6 +103,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	mux.HandleFunc("/api/state", s.handleState)
 	mux.HandleFunc("/api/event", s.handleEvent)
+	mux.HandleFunc("/api/face-status", s.handleFaceStatus)
 	mux.HandleFunc("/api/test/emotion", s.handleTestEmotion)
 	mux.HandleFunc("/health", s.handleHealth)
 
@@ -123,6 +129,16 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+
+	// Log when a new client starts polling (e.g. ESP32 face display coming online)
+	clientIP := r.RemoteAddr
+	s.mu.Lock()
+	if !s.knownClients[clientIP] {
+		s.knownClients[clientIP] = true
+		log.Printf("Face display online: %s", clientIP)
+	}
+	s.faceLastSeen = time.Now()
+	s.mu.Unlock()
 
 	state := s.provider.GetState()
 	if state == nil {
@@ -221,6 +237,26 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
+}
+
+// handleFaceStatus reports whether the face display is connected (polling recently).
+func (s *Server) handleFaceStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	s.mu.RLock()
+	lastSeen := s.faceLastSeen
+	s.mu.RUnlock()
+
+	connected := !lastSeen.IsZero() && time.Since(lastSeen) < 5*time.Second
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"connected":    connected,
+		"last_seen_ms": time.Since(lastSeen).Milliseconds(),
+	})
 }
 
 // handleHealth is a simple health check endpoint.
