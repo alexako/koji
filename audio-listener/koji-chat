@@ -1,0 +1,4 @@
+#!/bin/bash
+# Type to Koji. Usage: koji-chat [--no-voice]
+DIR="$(dirname "$(readlink -f "$0")")"
+cd "$DIR" && exec "$DIR/venv/bin/python" koji_chat.py "$@"
