@@ -16,6 +16,7 @@ import argparse
 import logging
 import os
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -38,6 +39,10 @@ logging.basicConfig(
     datefmt='%H:%M:%S'
 )
 log = logging.getLogger(__name__)
+
+# Set by koji_chat.py while Koji is speaking from a typed chat, so we don't
+# hear Koji's own voice through the mic and answer it a second time.
+CHAT_SPEAKING_FLAG = "/tmp/koji-chat-speaking"
 
 
 class AudioEvent(Enum):
@@ -78,6 +83,36 @@ WORD_REACTIONS = [
 ]
 
 
+# Phrases that mean the LLM is explaining a "no" instead of giving a fact.
+_NON_FACT_MARKERS = (
+    "does not", "doesn't", "do not", "there is no", "there's no", "not provide",
+    "no fact", "no specific", "worth remembering", "the statement", "it seems",
+    "koji",  # Koji's own name (wake word) misread as the person's name
+)
+
+
+def parse_fact(raw: str) -> Optional[str]:
+    """Pull a real fact out of the extractor's reply, or None.
+
+    Small models ignore 'reply with just no' and write a sentence explaining
+    why there's no fact. Only accept 'FACT: ...' lines and reject anything
+    that reads like a refusal, an explanation, or a truncated ramble.
+    """
+    text = raw.strip()
+    m = re.search(r"FACT:\s*(.+)", text, re.IGNORECASE)
+    if not m:
+        return None
+    fact = m.group(1).splitlines()[0].strip().strip('"\'').strip()
+    lower = fact.lower()
+    if not fact or lower.startswith(("no", "none", "n/a", "yes")):
+        return None
+    if any(marker in lower for marker in _NON_FACT_MARKERS):
+        return None
+    if len(fact.split()) > 12:
+        return None
+    return fact
+
+
 def match_word_reaction(text: str) -> Optional[tuple]:
     """Check if text matches any word reaction pattern.
     Returns (event, intensity) or None."""
@@ -99,7 +134,7 @@ class DetectionConfig:
     # Timing
     loud_min_duration: float = 0.1        # Seconds of loud before triggering
     silence_min_duration: float = 30.0    # Seconds of silence before triggering (was 3)
-    speech_check_interval: float = 2.0    # How often to run whisper
+    speech_check_interval: float = 4.0    # How often to run whisper
     music_check_interval: float = 1.0     # How often to check for music
     
     # Cooldowns (prevent event spam)
@@ -428,8 +463,9 @@ STRICT RULES — follow these exactly:
                         f'Someone said: "{spoken_text}"\n\n'
                         'Does this contain a fact worth remembering about this person '
                         '(like their name, something they like, or something important)?\n'
-                        'If yes, reply with ONLY the fact as a short phrase. '
-                        'If no, reply with just "no".'
+                        'If yes, reply with exactly one line: FACT: <the fact as a short phrase>\n'
+                        'If no, reply with exactly: NONE\n'
+                        'Do not explain.'
                     ),
                     "stream": False,
                     "options": {"num_predict": 30, "temperature": 0.3}
@@ -437,8 +473,8 @@ STRICT RULES — follow these exactly:
                 timeout=10.0
             )
             if resp.ok:
-                fact = resp.json().get("response", "").strip().strip('"')
-                if fact and fact.lower() not in ("no", "no.", "none", "n/a"):
+                fact = parse_fact(resp.json().get("response", ""))
+                if fact:
                     self.memory.add_fact(fact)
         except Exception as e:
             log.debug(f"Fact extraction failed: {e}")
@@ -829,8 +865,8 @@ class AudioListener:
     
     def _process_speech(self, audio: np.ndarray) -> None:
         """Check for speech and wake word in the audio buffer."""
-        if self.is_speaking:
-            return  # Don't listen to ourselves
+        if self.is_speaking or os.path.exists(CHAT_SPEAKING_FLAG):
+            return  # Don't listen to ourselves (or to koji_chat speaking)
         
         now = time.time()
         
@@ -852,8 +888,10 @@ class AudioListener:
             # Check for wake word first (triggers conversation mode)
             if self.analyzer.contains_wake_word(text):
                 self.last_name_time = now
-                self._start_conversation()
-                self._play_wake_sound()
+                if self.voice:
+                    # Chirp + conversation mode only make sense if Koji will answer
+                    self._start_conversation()
+                    self._play_wake_sound()
                 self._respond(text, AudioEvent.NAME_CALLED, speaker=speaker_name)
             elif self.in_conversation:
                 # In conversation mode — respond to everything

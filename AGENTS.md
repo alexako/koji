@@ -40,17 +40,28 @@ Koji is an AI-powered robot pet with a distributed architecture:
 └─────────────────┘
 ```
 
-**Voice Response Flow:**
+**Voice Response Flow** (only when the listener runs without `--no-voice`):
 1. PowerConf mic captures audio → Whisper transcribes speech
 2. Wake word "Koji" detected (fuzzy phonetic matching) → enters 30s conversation mode
-3. Transcribed text + current mood sent to Ollama (phi3:mini) on `thebrain`
+3. Transcribed text + current mood sent to Ollama (mistral:latest) on `thebrain`
 4. LLM generates short response in Koji's personality (curious little kid robot)
 5. Response spoken via josay (Chatterbox TTS) through system audio
 6. Conversation window extends 30s after each response
+7. In the background, the LLM pulls out facts worth remembering into `data/koji_memory.txt`
+   (strict `FACT:`/`NONE` format, filtered by `parse_fact()`)
+
+**Sound-only mode** (`--no-voice`, the current deployment): sounds, music, silence,
+speech and the wake word only send mood events to the brain. No LLM, no TTS, no chirp.
+
+**Kid Chat** (`audio-listener/koji-chat`): a terminal chat for a 7-year-old with a
+kid-safe prompt, a grown-up nudge for injuries and feelings that is enforced in code,
+and no memory writes. Talks via josay unless `--no-voice`. While it speaks it creates
+`/tmp/koji-chat-speaking` so the listener ignores Koji's own voice. See
+`audio-listener/README.md`.
 
 **Current Deployment:**
 - Brain server runs on `theserver` at `http://192.168.1.41:8585`
-- Audio listener runs on `thebrain` (192.168.1.241) with Anker PowerConf USB mic
+- Audio listener runs on `thebrain` (192.168.1.241) with Anker PowerConf USB mic, in sound-only mode (`--no-voice`)
 - ESP32 face display polls `/api/state` every 500ms
 - CI/CD via Gitea Actions auto-deploys brain on push to main
 
