@@ -19,3 +19,10 @@ requests>=2.31.0
 
 # For faster whisper inference (optional but recommended)
 # torch with CUDA if you have a GPU
+
+# Turn detection (Silero VAD + Smart Turn ONNX models, downloaded once and hash-checked)
+onnxruntime>=1.20
+certifi>=2024.0
+
+# bench_voice.py reads WAVs
+soundfile>=0.12

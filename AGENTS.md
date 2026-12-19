@@ -41,12 +41,12 @@ Koji is an AI-powered robot pet with a distributed architecture:
 ```
 
 **Voice Response Flow** (only when the listener runs without `--no-voice`):
-1. PowerConf mic captures audio → Whisper transcribes speech
-2. Wake word "Koji" detected (fuzzy phonetic matching) → enters 30s conversation mode
-3. Transcribed text + current mood sent to Ollama (mistral:latest) on `thebrain`
-4. LLM generates short response in Koji's personality (curious little kid robot)
-5. Response spoken via josay (Chatterbox TTS) through system audio
-6. Conversation window extends 30s after each response
+1. PowerConf mic at 16 kHz → Silero VAD + Smart Turn (`turn.py`) cut speech into turns
+2. Whisper (base, primed with "Hey Koji") transcribes each turn once (~30 ms on the 5070 Ti)
+3. Wake word "Koji" (exact word match) → conversation mode, 45 s after Koji last spoke
+4. `conversation.py` streams Ollama (mistral) with chat history + mood + remembered facts
+5. Each sentence goes to kiai (Orpheus TTS, local) as soon as it's written; audio plays as it streams
+6. ~0.9 s from end of speech to Koji's first word (`bench_voice.py`)
 7. In the background, the LLM pulls out facts worth remembering into `data/koji_memory.txt`
    (strict `FACT:`/`NONE` format, filtered by `parse_fact()`)
 

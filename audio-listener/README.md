@@ -4,13 +4,19 @@ Monitors your microphone and sends events to the Koji brain server when it detec
 
 - **Loud sounds** - Startles Koji (amplitude threshold)
 - **Music** - Makes Koji happy (beat detection via librosa)
-- **Speech** - General awareness (Whisper transcription)
-- **"Koji"** - Excites Koji when you say his name (wake word detection)
+- **Speech** - General awareness. Speech is cut into turns by Silero VAD + Smart Turn
+  (`turn.py`) and each turn is transcribed once by Whisper
+- **"Koji"** - Excites Koji when you say his name (exact-word wake match; Whisper is primed with
+  "Hey Koji" so it spells the name right)
 
 It runs in one of two modes:
 
-- **Voice mode** (default) - after the wake word, Koji answers out loud: Ollama
-  writes the reply, josay speaks it, and a 30s conversation window stays open.
+- **Voice mode** (default) - after the wake word, Koji answers out loud through the
+  streaming voice loop in `conversation.py`: Ollama (mistral) streams the reply, each
+  sentence goes to kiai (Orpheus TTS on thebrain) as soon as it's written, and audio plays
+  as it arrives. Follow-ups need no wake word for 45 s after Koji last spoke; the chat
+  history carries context. **~0.9 s from the end of your sentence to Koji's first word**
+  (measured with `bench_voice.py`, 5-turn conversation: median 905 ms, max 1084 ms).
 - **Sound-only mode** (`--no-voice`) - sounds and speech only change Koji's mood
   on the brain. No Ollama, no TTS, no wake chirp, no conversation window.
   This is how it currently runs on `thebrain`.
@@ -64,11 +70,16 @@ python listener.py --debug
 |------|---------|-------------|
 | `--brain-url` | `http://192.168.1.41:8585` | Brain server URL |
 | `--device` | system default | Audio input device index |
-| `--whisper-model` | `tiny` | Whisper model: tiny, base, small, medium, large |
+| `--whisper-model` | `base` | Whisper model: tiny, base, small, medium, large (base: ~30 ms per turn on the 5070 Ti) |
+| `--sample-rate` | 16000 if accepted | Capture rate; everything downstream wants 16 kHz |
 | `--loud-threshold` | `0.15` | RMS amplitude threshold for "loud" sounds |
 | `--ollama-url` | `http://localhost:11434` | Ollama API for voice replies |
 | `--model` | `mistral:latest` | Ollama model for voice replies |
-| `--no-voice` | off | Sound-only mode: detect sounds/speech and set Koji's mood, but never talk back (no Ollama, no TTS, no wake chirp) |
+| `--no-voice` | off | Sound-only mode: detect sounds/speech and set Koji's mood, but never talk back (no Ollama, no TTS) |
+| `--kiai-url` | `http://localhost:8880` | kiai TTS API. Key from `KIAI_API_KEY` or `~/.config/kiai/koji.key` |
+| `--tts-voice` | `zoe` | kiai voice for Koji (tara, leah, jess, mia, zoe, leo, dan, zac) |
+| `--kid` | off | Kid-safe voice mode: koji_chat's prompt and in-code grown-up nudges, no memory writes |
+| `--output-device` | system default | Where Koji's voice plays |
 | `--debug` | off | Enable debug logging |
 
 ## Events Sent
@@ -84,29 +95,40 @@ python listener.py --debug
 ## Architecture
 
 ```
-Microphone
+Microphone (16 kHz)
     |
-    v
-[sounddevice capture]
-    |
-    +---> Amplitude check (fast, every block)
-    |         |
-    |         +--> loud_noise event
-    |         +--> silence event
-    |
-    +---> Music detection (every 1s via librosa)
-    |         |
-    |         +--> music event
-    |
-    +---> Speech recognition (every 4s via Whisper)
+    +---> Amplitude check (every block) ---> loud_noise / silence events
+    +---> Music detection (every 1s, librosa) ---> music event
+    +---> Turn detection (turn.py: Silero VAD per 32 ms, Smart Turn after a 0.2 s pause)
               |
-              +--> speech event
-              +--> name_called event (if "Koji" detected)
+              v  one turn = one utterance, ~0.2 s after you sound finished
+          Whisper (base, prompt "Hey Koji...") ---> text
+              |
+              +--> no wake word, no conversation: speech / word-reaction / name_called events
+              +--> "Koji" or in conversation (voice mode):
+                     brain event (mood) -> conversation.py:
+                     Ollama stream -> sentence splitter -> kiai stream -> speaker
 ```
+
+Turn-taking details:
+- While Koji talks the turn detector is muted (he'd hear himself); it reopens 0.3 s after he stops.
+- If you start talking again before Koji's first word, that reply is dropped and the two turns are
+  merged ("I'm making tea." ... "Want some?" -> one request).
+- A bare "Koji!" makes the face react at once; Koji then waits until you've been quiet for 1.2 s
+  before answering, so "Koji, ... tell me a joke" is one request.
+
+Measure the loop with `bench_voice.py` (replays 16 kHz WAVs through the real pipeline at real-time
+pace, stub brain, silent playback): `./venv/bin/python bench_voice.py a.wav b.wav ...`
+
+VRAM on thebrain: kiai (~8 GB) + mistral (~3.7 GB) + Whisper base must fit together on the 16 GB card.
+kiai unloads after 30 min idle and takes ~40 s to come back; the listener warms both models at start.
+
+`turn.py` and `whisper_features.py` are ported from Casey Grothaus's desk-robot (MIT); see
+`THIRD_PARTY_LICENSES.md`.
 
 ## Memory
 
-In voice mode, each thing said to Koji is also sent to the LLM to pull out
+In voice mode (not `--kid`), each thing said to Koji is also sent to the LLM to pull out
 facts worth keeping (names, likes). They are stored one per line in
 `data/koji_memory.txt` and the last 10 go into every reply prompt.
 

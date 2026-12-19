@@ -5,8 +5,11 @@ Audio listener for Koji - monitors microphone and sends events to the brain serv
 Detects:
 - Loud sounds (amplitude threshold)
 - Music (beat detection via librosa)
-- Speech (whisper transcription)
+- Speech, cut into turns by Silero VAD + Smart Turn (turn.py), each turn transcribed once by Whisper
 - Name ("Koji" wake word)
+
+Voice mode (default): after the wake word Koji answers out loud through the streaming voice loop in
+conversation.py (Ollama -> kiai, sentence by sentence). --no-voice: mood events only.
 
 Usage:
     python listener.py --brain-url http://192.168.1.41:8585
@@ -28,6 +31,9 @@ import requests
 import sounddevice as sd
 from scipy.signal import resample_poly
 from math import gcd
+
+from conversation import Conversation, Player
+from turn import SAMPLE_RATE as TURN_RATE, Segmenter, SileroVAD, SmartTurn, TurnConfig
 
 # Lazy imports for heavy libraries
 librosa = None
@@ -134,7 +140,6 @@ class DetectionConfig:
     # Timing
     loud_min_duration: float = 0.1        # Seconds of loud before triggering
     silence_min_duration: float = 30.0    # Seconds of silence before triggering (was 3)
-    speech_check_interval: float = 4.0    # How often to run whisper
     music_check_interval: float = 1.0     # How often to check for music
     
     # Cooldowns (prevent event spam)
@@ -146,16 +151,11 @@ class DetectionConfig:
     
     # Whisper settings
     whisper_model: str = "base"           # tiny, base, small, medium, large
-    wake_words: tuple = (
-        # Exact and near-exact
-        "koji", "coji", "kogi", "cozy", "kochi", "kohi", "kosi",
-        "cohi", "cogey", "koji's", "kody", "co-ji", "kodji", "kozy",
-        "ko ji", "kodgy", "khoji", "couji", "kouji",
-        # Common Whisper mishears from the logs
-        "kaji", "coach", "coachie", "coaching", "co-sie", "cosie",
-        "georgie", "co ji", "cosy",
-    )
-    conversation_timeout: float = 30.0    # Seconds to keep listening after wake word
+    # Koji's name as Whisper writes it. Exact words only: the old fuzzy/phonetic matching fired on
+    # "code", "coffee", "candy", "copy"... The STT prompt below makes Whisper spell "Koji" right.
+    wake_words: tuple = ("koji", "koji's", "kojis", "kouji", "kohji", "khoji", "kodji", "coji", "kogi", "kochi")
+    stt_prompt: str = "Hey Koji. Koji is a robot bunny."
+    conversation_timeout: float = 45.0    # Seconds to keep listening after Koji last spoke
 
 
 class BrainClient:
@@ -636,121 +636,64 @@ class AudioAnalyzer:
             log.debug(f"Music detection error: {e}")
             return False, 0.0
     
-    def transcribe_speech(self, audio: np.ndarray) -> Optional[str]:
-        """
-        Transcribe audio using Whisper.
-        Returns transcription or None if no speech detected.
-        """
+    HALLUCINATIONS = {"", "thank you", "thanks for watching", "subscribe", "you", "bye", "thank you very much",
+                      "thanks", "okay", "hmm", "uh", "um"}
+
+    def transcribe_speech(self, audio: np.ndarray, already_16k: bool = False) -> Optional[str]:
+        """Transcribe one turn with Whisper (name hint in the prompt). None for silence/hallucinations."""
         model = self._load_whisper()
-        
         try:
-            # Resample to 16kHz - Whisper expects float32 at 16kHz
-            audio_float = self._resample_to_16k(audio).astype(np.float32)
-            
-            # Pad or trim to 30 seconds (whisper's expected input)
-            audio_padded = whisper.pad_or_trim(audio_float)
-            
-            # Make log-Mel spectrogram
-            mel = whisper.log_mel_spectrogram(audio_padded).to(model.device)
-            
-            # Detect language and decode
-            options = whisper.DecodingOptions(
-                language="en",
-                fp16=False,  # Use fp32 for CPU
-                without_timestamps=True
-            )
-            result = whisper.decode(model, mel, options)
-            
-            text = result.text.strip().lower()
-            
-            # Filter out common Whisper hallucinations on silence/noise
-            hallucinations = [
-                "thank you", "thanks for watching", "subscribe",
-                "you", "bye", "", "."
-            ]
-            if text in hallucinations:
+            audio16 = audio if already_16k else self._resample_to_16k(audio)
+            result = model.transcribe(
+                audio16.astype(np.float32), language="en", fp16=(model.device.type == "cuda"),
+                initial_prompt=self.config.stt_prompt, condition_on_previous_text=False,
+                temperature=0.0, without_timestamps=True)
+            text = result["text"].strip()
+            norm = re.sub(r"[^a-z' ]", "", text.lower()).strip()
+            if norm in self.HALLUCINATIONS:
                 return None
-                
-            return text if text else None
-            
+            return text or None
         except Exception as e:
             log.debug(f"Transcription error: {e}")
             return None
-    
+
     def contains_wake_word(self, text: str) -> bool:
-        """Check if transcription contains Koji's name using fuzzy matching."""
+        """True if the transcript contains Koji's name (exact word match, "ko ji" joined)."""
         if not text:
             return False
-        text_lower = text.lower()
-        
-        # Exact substring match against known wake words
-        if any(word in text_lower for word in self.config.wake_words):
-            return True
-        
-        # Fuzzy match each word against "koji" and common phonetic targets
-        targets = ["koji", "kochi", "cozy", "coji"]
-        for word in text_lower.replace(",", " ").replace(".", " ").split():
-            word = word.strip(".,!?'\"")
-            if len(word) < 3 or len(word) > 9:
-                continue
-            for target in targets:
-                if self._is_similar(word, target, max_dist=2):
-                    return True
-        
-        # Check if it sounds like "koji" using starting consonant patterns
-        # Whisper tends to keep the initial K/C sound
-        for word in text_lower.replace(",", " ").replace(".", " ").split():
-            word = word.strip(".,!?'\"")
-            if len(word) < 3 or len(word) > 9:
-                continue
-            # Starts with k/c sound + has an 'i' or 'ee' ending
-            if (word[0] in ('k', 'c') and 
-                any(word.endswith(s) for s in ('i', 'ie', 'ji', 'gy', 'sy', 'ey', 'ee', 'y'))):
-                log.debug(f"Phonetic wake word match: '{word}'")
-                return True
-        
-        return False
-    
-    @staticmethod
-    def _is_similar(a: str, b: str, max_dist: int = 2) -> bool:
-        """Simple Levenshtein distance check."""
-        if abs(len(a) - len(b)) > max_dist:
-            return False
-        m, n = len(a), len(b)
-        dp = list(range(n + 1))
-        for i in range(1, m + 1):
-            prev, dp[0] = dp[0], i
-            for j in range(1, n + 1):
-                temp = dp[j]
-                dp[j] = min(
-                    dp[j] + 1,
-                    dp[j-1] + 1,
-                    prev + (0 if a[i-1] == b[j-1] else 1)
-                )
-                prev = temp
-        return dp[n] <= max_dist
+        low = re.sub(r"\b(ko|co)[\s-]+ji\b", r"\1ji", text.lower())
+        words = set(re.findall(r"[a-z']+", low))
+        return any(w in words for w in self.config.wake_words)
 
 
 class AudioListener:
     """Main audio listener that captures and processes audio."""
     
     def __init__(self, brain_client: BrainClient, config: DetectionConfig,
-                 sample_rate: int = 48000, block_size: int = 1024,
-                 voice: Optional[KojiVoice] = None,
-                 speaker: Optional[SpeakerRecognizer] = None):
+                 sample_rate: int = TURN_RATE, block_size: int = 512,
+                 voice: Optional[Conversation] = None,
+                 speaker: Optional[SpeakerRecognizer] = None,
+                 turn_config: Optional[TurnConfig] = None):
         self.brain = brain_client
         self.config = config
         self.sample_rate = sample_rate
         self.block_size = block_size
-        self.voice = voice
+        self.voice = voice            # the streaming voice loop, None in --no-voice mode
         self.speaker = speaker
-        
+        self.turn_config = turn_config or TurnConfig()
+
         self.analyzer = AudioAnalyzer(config, sample_rate)
-        
-        # Audio buffer for analysis
+        self.segmenter: Optional[Segmenter] = None   # built in start_turns() (downloads models once)
+        self.turn_queue: queue.Queue = queue.Queue()
+        self.handling = threading.Event()   # a turn is being transcribed/answered
+        self.wake_wait = 1.2                # after a bare "Koji!", answer once it's been this quiet (s)
+        self.cancel_reply = threading.Event()   # set when they start talking again before Koji's first word
+        self.carry_text: Optional[str] = None   # text of a dropped reply, merged into the next turn
+
+        # Audio buffer for music analysis
         self.audio_buffer = np.array([], dtype=np.float32)
         self.buffer_lock = threading.Lock()
-        
+
         # State tracking
         self.last_loud_time = 0.0
         self.last_music_time = 0.0
@@ -759,38 +702,36 @@ class AudioListener:
         self.last_silence_time = 0.0
         self.loud_start_time: Optional[float] = None
         self.silence_start_time: Optional[float] = None
-        
-        # Conversation mode: after wake word, keep listening for responses
+
+        # Conversation mode: after the wake word, every turn is for Koji until it times out
         self.conversation_until: float = 0.0
         self.last_mood: str = "curious"
         self.last_intensity: float = 0.5
-        self.is_speaking: bool = False
-        
+        self.last_reply = None        # ReplyTiming of the latest answer (tests read it)
+        self.memory: Optional[ConversationMemory] = None   # set in voice mode: facts get extracted into it
+        self.on_reply = None          # optional callback(text, timing, end_to_audio_s)
+
         # Control
         self.running = False
         self.audio_queue: queue.Queue = queue.Queue()
-        
+
     def _audio_callback(self, indata, frames, time_info, status):
         """Called by sounddevice for each audio block."""
         if status:
             log.warning(f"Audio status: {status}")
-        
-        # Convert to mono float32
-        audio = indata[:, 0].astype(np.float32)
-        self.audio_queue.put(audio.copy())
-    
+        self.audio_queue.put(indata[:, 0].astype(np.float32).copy())
+
     def _process_amplitude(self, audio: np.ndarray) -> None:
         """Check for loud sounds and silence."""
         now = time.time()
         amplitude = self.analyzer.get_amplitude(audio)
-        
+
         # Loud sound detection
         if amplitude > self.config.loud_threshold:
             if self.loud_start_time is None:
                 self.loud_start_time = now
             elif (now - self.loud_start_time >= self.config.loud_min_duration and
                   now - self.last_loud_time >= self.config.loud_cooldown):
-                # Intensity based on how much over threshold
                 intensity = min(1.0, amplitude / self.config.loud_threshold)
                 self.brain.send_event(AudioEvent.LOUD_NOISE, intensity)
                 self.last_loud_time = now
@@ -798,7 +739,7 @@ class AudioListener:
             self.silence_start_time = None
         else:
             self.loud_start_time = None
-            
+
             # Silence detection
             if amplitude < self.config.silence_threshold:
                 if self.silence_start_time is None:
@@ -810,155 +751,219 @@ class AudioListener:
                     self.silence_start_time = now  # Reset to avoid spam
             else:
                 self.silence_start_time = None
-    
+
     def _process_music(self, audio: np.ndarray) -> None:
         """Check for music in the audio buffer."""
         now = time.time()
-        
         if now - self.last_music_time < self.config.music_cooldown:
             return
-            
         is_music, confidence = self.analyzer.detect_music(audio)
-        
         if is_music and confidence > 0.5:
             self.brain.send_event(AudioEvent.MUSIC, confidence)
             self.last_music_time = now
-    
+
     @property
     def in_conversation(self) -> bool:
         """Whether Koji is in active conversation mode."""
         return time.time() < self.conversation_until
-    
-    def _play_wake_sound(self) -> None:
-        """Play a quick chirp to acknowledge the wake word."""
-        import subprocess, os
-        sound = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "sounds", "wake.wav")
-        if os.path.exists(sound):
-            subprocess.Popen(["aplay", sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    
+
+    @property
+    def muted(self) -> bool:
+        """Don't feed the turn detector while Koji (or koji_chat) is talking: he'd hear himself."""
+        return (self.voice is not None and self.voice.speaking.is_set()) or os.path.exists(CHAT_SPEAKING_FLAG)
+
     def _start_conversation(self) -> None:
-        """Enter conversation mode — keep listening for follow-ups."""
+        """Enter/extend conversation mode: follow-ups don't need the wake word."""
         self.conversation_until = time.time() + self.config.conversation_timeout
-        log.info(f"Conversation mode: listening for {self.config.conversation_timeout}s")
-    
-    def _respond(self, text: str, event: AudioEvent = AudioEvent.SPEECH, 
-                 speaker: Optional[str] = None) -> None:
-        """Send event to brain, generate LLM response, speak it."""
-        result = self.brain.send_event(event, 0.8, {"text": text, "speaker": speaker or ""})
-        
-        if result:
-            self.last_mood = result.get("mood", "curious")
-            self.last_intensity = result.get("intensity", 0.5)
-        
-        if self.voice:
-            response = self.voice.generate_response(
-                text, self.last_mood, self.last_intensity, speaker=speaker
-            )
-            if response:
-                # Speak in background so we keep listening
-                def _speak_and_extend():
-                    self.is_speaking = True
-                    self.voice.speak(response)
-                    self.is_speaking = False
-                    self._start_conversation()
-                threading.Thread(target=_speak_and_extend, daemon=True).start()
-    
-    def _process_speech(self, audio: np.ndarray) -> None:
-        """Check for speech and wake word in the audio buffer."""
-        if self.is_speaking or os.path.exists(CHAT_SPEAKING_FLAG):
-            return  # Don't listen to ourselves (or to koji_chat speaking)
-        
-        now = time.time()
-        
-        if now - self.last_speech_time < self.config.speech_cooldown:
+
+    # -- turns ----------------------------------------------------------------------------------------
+    def start_turns(self) -> None:
+        """Load the VAD + Smart Turn models and start the transcription worker."""
+        if self.segmenter is None:
+            self.segmenter = Segmenter(SileroVAD(), SmartTurn(), self.turn_config,
+                                       on_speech_start=self._on_speech_start)
+            self.analyzer._load_whisper()
+            self.analyzer.transcribe_speech(np.zeros(TURN_RATE, dtype=np.float32), already_16k=True)  # CUDA warm-up
+            threading.Thread(target=self._turn_worker, daemon=True).start()
+            log.info("Turn detection ready (Silero VAD + Smart Turn)")
+
+    def _on_speech_start(self) -> None:
+        """They started talking again: if Koji is still thinking (no sound yet), drop that reply."""
+        if self.handling.is_set() and self.voice is not None and not self.voice.speaking.is_set():
+            self.cancel_reply.set()
+
+    def _feed_turns(self, audio: np.ndarray) -> None:
+        if self.segmenter is None or self.muted:
             return
-        
-        text = self.analyzer.transcribe_speech(audio)
-        
-        if text:
-            # Identify who's speaking
-            speaker_name = None
-            if self.speaker:
-                audio_16k = self.analyzer._resample_to_16k(audio)
-                speaker_name = self.speaker.identify(audio_16k, sample_rate=16000)
-            
-            speaker_tag = f" [{speaker_name}]" if speaker_name else ""
-            log.info(f"Heard{speaker_tag}: '{text}'")
-            
-            # Check for wake word first (triggers conversation mode)
-            if self.analyzer.contains_wake_word(text):
-                self.last_name_time = now
-                if self.voice:
-                    # Chirp + conversation mode only make sense if Koji will answer
-                    self._start_conversation()
-                    self._play_wake_sound()
-                self._respond(text, AudioEvent.NAME_CALLED, speaker=speaker_name)
-            elif self.in_conversation:
-                # In conversation mode — respond to everything
-                remaining = self.conversation_until - now
-                log.info(f"Conversation mode ({remaining:.0f}s left) — responding")
-                self._respond(text, AudioEvent.SPEECH, speaker=speaker_name)
-            else:
-                # Check for quick word reactions (no LLM, just mood change)
-                reaction = match_word_reaction(text)
-                if reaction:
-                    event, intensity, keyword = reaction
-                    log.info(f"Word reaction: '{keyword}' -> {event.value} ({intensity})")
-                    self.brain.send_event(event, intensity, {"text": text, "speaker": speaker_name or ""})
+        block = audio if self.sample_rate == TURN_RATE else self.analyzer._resample_to_16k(audio)
+        turn = self.segmenter.push(block)
+        if turn is not None:
+            log.debug(f"turn {len(turn) / TURN_RATE:.1f}s: {self.segmenter.last_decision}")
+            self.turn_queue.put((turn, self.segmenter.ended_at))
+
+    def _turn_worker(self) -> None:
+        pending = None   # (text, audio, ended_at, deadline) after a bare "Koji!"
+        while True:
+            try:
+                audio, ended_at = self.turn_queue.get(timeout=None if pending is None else 0.1)
+            except queue.Empty:
+                seg = self.segmenter
+                quiet = time.time() - max(pending[2], seg._last_loud_at if seg else 0.0)
+                if (seg is not None and seg.speaking) or quiet < self.wake_wait:
+                    if time.time() < pending[3] + 8.0:
+                        continue                         # still talking (or just paused): wait for the rest
+                text, audio, ended_at, _ = pending       # they stopped after the name: answer it
+                pending = None
+                self._safe_handle(text, audio, ended_at, 0.0, name_announced=True)
+                continue
+            self.handling.set()
+            try:
+                t0 = time.time()
+                text = self.analyzer.transcribe_speech(audio, already_16k=True)
+                stt_ms = (time.time() - t0) * 1000
+                if not text:
+                    continue
+                if self.carry_text:                      # "...make some tea." [kept talking] "Want any?"
+                    text = f"{self.carry_text} {text}"
+                    self.carry_text = None
+                if pending is not None:                  # "Koji," ... "tell me a joke" -> one request
+                    text = f"{pending[0].rstrip('.!?')}, {text}"
+                    audio = np.concatenate([pending[1], audio])
+                    pending = None
+                    self._safe_handle(text, audio, ended_at, stt_ms, name_announced=True)
+                elif self.voice is not None and self._bare_wake(text):
+                    self._announce_name(text)
+                    pending = (text, audio, ended_at, time.time())
+                    log.info(f"Heard just the name ('{text}'), listening for the rest")
                 else:
-                    # Generic speech
-                    self.brain.send_event(
-                        AudioEvent.SPEECH, 
-                        0.5,
-                        {"text": text, "speaker": speaker_name or ""}
-                    )
-            
-            self.last_speech_time = now
-    
+                    self._safe_handle(text, audio, ended_at, stt_ms)
+            finally:
+                if pending is None:
+                    self.handling.clear()
+
+    def _bare_wake(self, text: str) -> bool:
+        """'Koji.', 'Hey Koji!', 'Koji?': the name and at most one other short word."""
+        if not self.analyzer.contains_wake_word(text):
+            return False
+        words = re.findall(r"[a-z']+", text.lower())
+        rest = [w for w in words if w not in self.config.wake_words and w not in ("hey", "hi", "hello", "yo", "ok", "okay")]
+        return len(rest) == 0
+
+    def _announce_name(self, text: str) -> None:
+        """The face reacts to its name immediately, before the sentence is finished."""
+        self.last_name_time = time.time()
+        self._start_conversation()
+        result = self.brain.send_event(AudioEvent.NAME_CALLED, 0.8, {"text": text})
+        if result:
+            self.last_mood = result.get("mood", self.last_mood)
+            self.last_intensity = result.get("intensity", self.last_intensity)
+
+    def _safe_handle(self, *args, **kwargs) -> None:
+        self.handling.set()
+        try:
+            self._handle_text(*args, **kwargs)
+        except Exception as e:  # keep listening whatever happens
+            log.exception(f"turn handling failed: {e}")
+        finally:
+            self.handling.clear()
+
+    def _handle_text(self, text: str, audio: np.ndarray, ended_at: float, stt_ms: float = 0.0,
+                     name_announced: bool = False) -> None:
+        """React to one transcribed turn: wake word / conversation -> answer; else mood events."""
+        now = time.time()
+        speaker_name = None
+        if self.speaker:
+            speaker_name = self.speaker.identify(audio, sample_rate=TURN_RATE)
+        tag = f" [{speaker_name}]" if speaker_name else ""
+        log.info(f"Heard{tag}: '{text}' (turn end -> text {(now - ended_at) * 1000:.0f} ms, STT {stt_ms:.0f} ms)")
+        meta = {"text": text, "speaker": speaker_name or ""}
+
+        wake = self.analyzer.contains_wake_word(text)
+        if wake or (self.voice is not None and self.in_conversation):
+            event = AudioEvent.NAME_CALLED if (wake and not name_announced) else AudioEvent.SPEECH
+            if wake:
+                self.last_name_time = now
+            result = self.brain.send_event(event, 0.8, meta)
+            if result:
+                self.last_mood = result.get("mood", self.last_mood)
+                self.last_intensity = result.get("intensity", self.last_intensity)
+            if self.voice is not None:
+                self._start_conversation()
+                called = time.time()
+                self.cancel_reply.clear()
+                if self.segmenter is not None and self.segmenter.speaking:
+                    self.cancel_reply.set()              # already talking again while we transcribed
+                timing = self.voice.respond(text, self.last_mood, self.last_intensity, speaker=speaker_name,
+                                            cancel=self.cancel_reply)
+                if timing.cancelled:
+                    self.carry_text = text
+                    return
+                end_to_audio = (called - ended_at) + timing.first_audio if timing.first_audio else None
+                if end_to_audio is not None:
+                    log.info(f"Latency: end of speech -> Koji's first audio {end_to_audio * 1000:.0f} ms")
+                self.last_reply = timing
+                self._start_conversation()
+                if self.memory is not None and not self.voice.kid:
+                    threading.Thread(target=self._remember, args=(text,), daemon=True).start()
+                if self.on_reply:
+                    self.on_reply(text, timing, end_to_audio)
+        else:
+            if now - self.last_speech_time < self.config.speech_cooldown:
+                return
+            reaction = match_word_reaction(text)
+            if reaction:
+                event, intensity, keyword = reaction
+                log.info(f"Word reaction: '{keyword}' -> {event.value} ({intensity})")
+                self.brain.send_event(event, intensity, meta)
+            else:
+                self.brain.send_event(AudioEvent.SPEECH, 0.5, meta)
+        self.last_speech_time = now
+
+    def _remember(self, text: str) -> None:
+        """Background: ask the LLM whether `text` holds a fact worth keeping (strict FACT:/NONE)."""
+        try:
+            resp = requests.post(f"{self.voice.ollama_url}/api/generate", timeout=15, json={
+                "model": self.voice.model, "stream": False, "keep_alive": "60m",
+                "prompt": (f'Someone said: "{text}"\n\n'
+                           'Does this contain a fact worth remembering about this person '
+                           '(like their name, something they like, or something important)?\n'
+                           'If yes, reply with exactly one line: FACT: <the fact as a short phrase>\n'
+                           'If no, reply with exactly: NONE\nDo not explain.'),
+                "options": {"num_predict": 30, "temperature": 0.3}})
+            fact = parse_fact(resp.json().get("response", "")) if resp.ok else None
+            if fact:
+                self.memory.add_fact(fact)
+        except Exception as e:
+            log.debug(f"fact extraction failed: {e}")
+
     def _analysis_loop(self):
-        """Background thread for audio analysis."""
+        """Background thread: amplitude every block, music every second, turns continuously."""
         music_check_samples = int(self.sample_rate * self.config.music_check_interval)
-        speech_check_samples = int(self.sample_rate * self.config.speech_check_interval)
-        
         last_music_check = 0
-        last_speech_check = 0
         total_samples = 0
-        
+
         while self.running:
             try:
-                # Get audio from queue with timeout
                 audio = self.audio_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
-            
-            # Always check amplitude (fast)
+
             self._process_amplitude(audio)
-            
-            # Add to buffer for longer-term analysis
+            self._feed_turns(audio)
+
             with self.buffer_lock:
                 self.audio_buffer = np.concatenate([self.audio_buffer, audio])
-                
-                # Keep buffer at reasonable size (last 5 seconds)
                 max_samples = self.sample_rate * 5
                 if len(self.audio_buffer) > max_samples:
                     self.audio_buffer = self.audio_buffer[-max_samples:]
-            
+
             total_samples += len(audio)
-            
-            # Periodic music check
             if total_samples - last_music_check >= music_check_samples:
                 with self.buffer_lock:
                     if len(self.audio_buffer) >= music_check_samples:
                         self._process_music(self.audio_buffer[-music_check_samples:])
                 last_music_check = total_samples
-            
-            # Periodic speech check
-            if total_samples - last_speech_check >= speech_check_samples:
-                with self.buffer_lock:
-                    if len(self.audio_buffer) >= speech_check_samples:
-                        self._process_speech(self.audio_buffer[-speech_check_samples:])
-                last_speech_check = total_samples
-    
+
     def list_devices(self):
         """Print available audio devices."""
         print("\nAvailable audio devices:")
@@ -974,6 +979,9 @@ class AudioListener:
             log.error("Cannot connect to brain server!")
             return
         log.info("Connected to brain server")
+        self.start_turns()
+        if self.voice is not None:
+            threading.Thread(target=self.voice.warm, daemon=True).start()
         
         self.running = True
         
@@ -1024,15 +1032,15 @@ def main():
     )
     parser.add_argument(
         "--whisper-model",
-        default="tiny",
+        default="base",
         choices=["tiny", "base", "small", "medium", "large"],
-        help="Whisper model size (default: tiny)"
+        help="Whisper model size (default: base; ~30 ms per turn on the 5070 Ti)"
     )
     parser.add_argument(
         "--sample-rate",
         type=int,
         default=None,
-        help="Capture sample rate in Hz (default: auto-detect from device, typically 48000)"
+        help="Capture sample rate in Hz (default: 16000 if the device accepts it, else its own rate)"
     )
     parser.add_argument(
         "--loud-threshold",
@@ -1055,6 +1063,11 @@ def main():
         action="store_true",
         help="Disable voice responses (LLM + TTS)"
     )
+    parser.add_argument("--kiai-url", default="http://localhost:8880", help="kiai TTS API (default: local)")
+    parser.add_argument("--tts-voice", default="zoe", help="kiai voice for Koji (default: zoe)")
+    parser.add_argument("--kid", action="store_true",
+                        help="Kid-safe voice mode (koji_chat's prompt and grown-up nudges, no memory)")
+    parser.add_argument("--output-device", default=None, help="Speaker device (default: system default)")
     parser.add_argument(
         "--debug",
         action="store_true",
@@ -1072,32 +1085,37 @@ def main():
         whisper_model=args.whisper_model,
     )
     
-    # Auto-detect sample rate from device if not specified
+    # 16 kHz capture: the VAD, Smart Turn, Whisper and librosa all want 16 kHz, and PipeWire's resampler
+    # is better than resampling block by block here.
     sample_rate = args.sample_rate
     if sample_rate is None:
-        if args.device is not None:
-            dev_info = sd.query_devices(args.device)
-            sample_rate = int(dev_info['default_samplerate'])
-            log.info(f"Auto-detected sample rate: {sample_rate}Hz from device '{dev_info['name']}'")
-        else:
-            sample_rate = 16000  # Default for system default device
-    
+        try:
+            sd.check_input_settings(device=args.device, samplerate=TURN_RATE, channels=1, dtype="float32")
+            sample_rate = TURN_RATE
+        except Exception:
+            sample_rate = int(sd.query_devices(args.device, kind="input")["default_samplerate"])
+    log.info(f"Capture at {sample_rate} Hz")
+
     # Create brain client
     brain = BrainClient(args.brain_url)
     
-    # Create voice (LLM + TTS) if enabled
+    # Voice loop (streaming LLM + TTS) if enabled
     voice = None
     if not args.no_voice:
-        voice = KojiVoice(ollama_url=args.ollama_url, model=args.model)
-        if not voice.is_available():
-            log.warning("Voice responses disabled (Ollama not available)")
-            voice = None
-    
+        memory = ConversationMemory()
+        voice = Conversation(ollama_url=args.ollama_url, model=args.model, kiai_url=args.kiai_url,
+                             voice=args.tts_voice, kid=args.kid, player=Player(args.output_device),
+                             facts=lambda: memory.facts)
+
     # Create speaker recognizer (lazy-loads on first use)
     speaker = SpeakerRecognizer()
     
     # Create listener
-    listener = AudioListener(brain, config, sample_rate=sample_rate, voice=voice, speaker=speaker)
+    listener = AudioListener(brain, config, sample_rate=sample_rate,
+                             block_size=512 if sample_rate == TURN_RATE else 1024,
+                             voice=voice, speaker=speaker)
+    if voice is not None and not args.kid:
+        listener.memory = memory
     
     if args.list_devices:
         listener.list_devices()
