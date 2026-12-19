@@ -5,7 +5,8 @@
 ## Project Overview
 
 Koji is an AI-powered robot pet with a distributed architecture:
-- **Brain Server** (Go) - Runs on a home server, handles emotional state and LLM decisions
+- **Brain Server** (Go) - Runs on `theserver`, handles emotional state and event processing
+- **Audio Listener** (Python) - Runs on `thebrain`, handles mic input (Whisper), LLM responses (Ollama), and TTS output (josay/Chatterbox)
 - **Body** (Go) - Runs on Raspberry Pi, handles sensors and actuators
 - **Face Display** (C++/Arduino) - Runs on ESP32 with GC9A01 round TFT, animated eyes
 
@@ -22,30 +23,52 @@ Koji is an AI-powered robot pet with a distributed architecture:
 ┌─────────────────┐                    ┌─────────────────┐
 │   Brain Server  │     HTTP/JSON      │     ESP32       │
 │   (theserver)   │◄──────────────────►│  (face display) │
-│   Port 8585     │   GET /api/state   │  192.168.1.194  │
+│   Port 8585     │   GET /api/state   │  192.168.1.205  │
 │                 │   (poll 500ms)     └─────────────────┘
 │  - Mood state   │     
 │  - Event proc   │     HTTP/JSON      ┌─────────────────┐
-│  - Decay loop   │◄──────────────────►│  Sensors (TBD)  │
-│  - Face emotion │   POST /api/event  │  (desktop/Pi)   │
-└─────────────────┘                    └─────────────────┘
-        │
-        │  Gitea Actions (auto-deploy on push to main)
-        ▼
-┌─────────────────┐
+│  - Decay loop   │◄──────────────────►│ Audio Listener  │
+│  - Face emotion │   POST /api/event  │  (thebrain)     │
+└─────────────────┘                    │  192.168.1.241  │
+        │                              │  - Whisper STT  │
+        │  Gitea Actions               │  - Ollama LLM   │
+        │  (auto-deploy on push)       │  - josay TTS    │
+        ▼                              │  - PowerConf mic│
+┌─────────────────┐                    └─────────────────┘
 │   Docker        │
 │   koji-brain    │
 └─────────────────┘
 ```
 
+**Voice Response Flow** (only when the listener runs without `--no-voice`):
+1. PowerConf mic at 16 kHz → Silero VAD + Smart Turn (`turn.py`) cut speech into turns
+2. Whisper (base, primed with "Hey Koji") transcribes each turn once (~30 ms on the 5070 Ti)
+3. Wake word "Koji" (exact word match) → conversation mode, 45 s after Koji last spoke
+4. `conversation.py` streams Ollama (mistral) with chat history + mood + remembered facts
+5. Each sentence goes to kiai (Orpheus TTS, local) as soon as it's written; audio plays as it streams
+6. ~0.9 s from end of speech to Koji's first word (`bench_voice.py`)
+7. In the background, the LLM pulls out facts worth remembering into `data/koji_memory.txt`
+   (strict `FACT:`/`NONE` format, filtered by `parse_fact()`)
+
+**Sound-only mode** (`--no-voice`, the current deployment): sounds, music, silence,
+speech and the wake word only send mood events to the brain. No LLM, no TTS, no chirp.
+
+**Kid Chat** (`audio-listener/koji-chat`): a terminal chat for a 7-year-old with a
+kid-safe prompt, a grown-up nudge for injuries and feelings that is enforced in code,
+and no memory writes. Talks via josay unless `--no-voice`. While it speaks it creates
+`/tmp/koji-chat-speaking` so the listener ignores Koji's own voice. See
+`audio-listener/README.md`.
+
 **Current Deployment:**
 - Brain server runs on `theserver` at `http://192.168.1.41:8585`
+- Audio listener runs on `thebrain` (192.168.1.241) with Anker PowerConf USB mic, in sound-only mode (`--no-voice`)
 - ESP32 face display polls `/api/state` every 500ms
-- CI/CD via Gitea Actions auto-deploys on push to main
+- CI/CD via Gitea Actions auto-deploys brain on push to main
 
 **API Endpoints (Brain Server):**
 - `GET /api/state` - Current mood, intensity, face emotion, emotion_index
 - `POST /api/event` - Send sensor events, returns full state for immediate reaction
+- `GET /api/face-status` - Whether face display is connected (polling recently)
 - `GET /health` - Health check
 
 ---
